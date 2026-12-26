@@ -1,0 +1,233 @@
+<!DOCTYPE html>
+<html lang="id"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>Video switcher</title>
+<style>
+body{margin:0;padding:12px;background:#16181c;color:#e8e8e8;font:14px system-ui,sans-serif}
+.row{display:flex;flex-wrap:wrap;gap:8px;align-items:center;margin-bottom:10px}
+button,select,input{font:inherit;background:#2a2e35;color:#eee;border:1px solid #454b55;border-radius:5px;padding:6px 8px}
+button{cursor:pointer;font-weight:600}.big{min-width:74px;height:52px}
+.mon{display:grid;grid-template-columns:1fr 1fr;gap:10px;margin-bottom:10px}
+canvas{width:100%;display:block;background:#000}
+.box{border:4px solid #454b55;position:relative}.pgm{border-color:#e5322d}.pvw{border-color:#27c35a}
+#multi{display:grid;grid-template-columns:repeat(4,1fr);gap:10px;margin-bottom:10px}
+.cfg{display:grid;gap:4px;padding:4px}
+.on-p{background:#e5322d}.on-v{background:#1f9d49}.on{background:#c98a00}
+#warn{color:#ffc14d}
+</style></head><body>
+<div class="row"><b>Video switcher</b><span id="fps"></span><span id="warn"></span></div>
+<div class="mon"><div>Preview<div class="box pvw"><canvas id="pv" width="640" height="360"></canvas></div></div>
+<div>Program<div class="box pgm"><canvas id="pg" width="1920" height="1080"></canvas></div></div></div>
+<div class="row">Preview <span id="rv"></span></div>
+<div class="row">Program <span id="rp"></span></div>
+<div class="row"><button class="big" id="cut">CUT</button><button class="big" id="auto">AUTO</button>
+<select id="type"><option value="mix">Mix</option><option value="dip">Dip to black</option><option value="wipe">Wipe</option><option value="slide">Slide</option></select>
+<select id="dur"><option>0.5</option><option selected>1</option><option>2</option></select> detik
+T-bar <input type="range" id="tbar" min="0" max="1000" value="0" style="width:220px">
+<button class="big" id="ftb">FTB</button></div>
+<div id="multi"></div>
+<div class="row"><button id="add">Tambah CAM 4</button> Mikrofon <select id="mic"></select></div>
+<div class="row"><label><input type="checkbox" id="pip"> Picture-in-picture</label><select id="pipsrc"></select>
+<select id="pippos"><option value="br">Kanan bawah</option><option value="bl">Kiri bawah</option><option value="tr">Kanan atas</option><option value="tl">Kiri atas</option></select></div>
+<div class="row"><input id="ltn" placeholder="Nama"><input id="ltt" placeholder="Jabatan"><button id="lt">Lower third</button></div>
+<div class="row"><button id="out">Buka output</button><button id="rec">REC</button><label><input type="checkbox" id="iso"> Rekam tiap kamera (ISO)</label><span id="time"></span></div>
+<div class="row" id="files"></div>
+<script>
+const $=id=>document.getElementById(id), W=1920, H=1080;
+const pg=$('pg').getContext('2d'), pv=$('pv').getContext('2d');
+let saved={};try{saved=JSON.parse(localStorage.getItem('switcher'))||{}}catch(e){}
+let cams=[], slots=[], P=0, V=1, trans=null, tbarRev=false, ftb=0, ftbTo=0, ltOn=false, ltA=0, last=0, frames=0, fpsT=performance.now(), recs=[], recStart=0;
+let ac, gain, dest, micNode, micStream;
+
+function save(){try{localStorage.setItem('switcher',JSON.stringify({
+ slots:slots.map(s=>({dev:s.dev,label:s.label,res:s.res})),mic:$('mic').value,dur:$('dur').value,type:$('type').value,
+ ltn:$('ltn').value,ltt:$('ltt').value,pippos:$('pippos').value}))}catch(e){}}
+function warn(t){$('warn').textContent=t}
+
+function addSlot(c={}){
+ if(slots.length>=4)return;
+ const i=slots.length, s={dev:c.dev||'',label:c.label||'CAM '+(i+1),res:c.res||'720',video:document.createElement('video'),stream:null};
+ s.video.muted=true;s.video.playsInline=true;slots.push(s);
+ const d=document.createElement('div');
+ d.innerHTML=`<div class="box"><canvas width="320" height="180"></canvas></div><div class="cfg"><input aria-label="Label CAM ${i+1}"><select></select><select><option value="720">720p</option><option value="1080">1080p</option></select></div>`;
+ $('multi').append(d);
+ s.box=d.querySelector('.box');s.ctx=d.querySelector('canvas').getContext('2d');
+ const [name]=d.getElementsByTagName('input'), [sel,res]=d.getElementsByTagName('select');
+ s.sel=sel;name.value=s.label;res.value=s.res;
+ name.oninput=()=>{s.label=name.value;buttons();save()};
+ sel.onchange=()=>{s.dev=sel.value;bukaKamera(s);save()};
+ res.onchange=()=>{s.res=res.value;bukaKamera(s);save()};
+ $('add').hidden=slots.length>=4;
+ fill();buttons();
+}
+function buttons(){
+ for(const [id,bus] of [['rv','v'],['rp','p']]){
+  $(id).innerHTML='';
+  slots.forEach((s,i)=>{const b=document.createElement('button');b.className='big';b.textContent=(i+1)+' '+s.label;
+   b.onclick=()=>bus==='v'?preview(i):direct(i);$(id).append(b,' ')});
+ }
+ const k=$('pipsrc').value||'1';
+ $('pipsrc').replaceChildren(...slots.map((s,i)=>new Option(s.label,i)));$('pipsrc').value=k;
+ tally();
+}
+function tally(){
+ slots.forEach((s,i)=>{
+  s.box.className='box'+(i===P?' pgm':i===V?' pvw':'');
+  $('rv').children[i]?.classList.toggle('on-v',i===V);
+  $('rp').children[i]?.classList.toggle('on-p',i===P);
+ });
+}
+function preview(i){if(i<slots.length&&!trans){V=i;tally()}}
+function resetT(){trans=null;$('tbar').value=tbarRev?1000:0}
+function direct(i){if(i<slots.length){resetT();if(i!==P){V=P;P=i}tally()}}
+function swap(){[P,V]=[V,P];tally()}
+function cut(){resetT();swap()}
+function auto(){if(!trans&&P!==V)trans={t:0,auto:true}}
+
+async function bukaKamera(s){
+ s.stream?.getTracks().forEach(t=>t.stop());s.stream=null;s.video.srcObject=null;
+ if(!s.dev)return;
+ const h=+s.res, dev=s.dev;
+ try{
+  const st=await navigator.mediaDevices.getUserMedia({video:{deviceId:{exact:dev},width:{ideal:h*16/9},height:{ideal:h},frameRate:{ideal:30}}});
+  if(s.dev!==dev||+s.res!==h){st.getTracks().forEach(t=>t.stop());return}
+  s.stream?.getTracks().forEach(t=>t.stop());s.stream=st;s.video.srcObject=st;await s.video.play();warn('');
+  st.getVideoTracks()[0].onended=()=>{s.stream=null;warn('⚠ '+s.label+' terputus. Cek kabelnya.')};
+ }catch(e){warn('⚠ '+s.label+' gagal dibuka ('+e.name+')')}
+}
+async function openMic(){
+ micNode?.disconnect();micStream?.getTracks().forEach(t=>t.stop());
+ if(!$('mic').value)return;
+ try{micStream=await navigator.mediaDevices.getUserMedia({audio:{deviceId:{exact:$('mic').value},echoCancellation:false,noiseSuppression:false,autoGainControl:false}});
+  micNode=ac.createMediaStreamSource(micStream);micNode.connect(gain);
+  micStream.getAudioTracks()[0].onended=()=>warn('⚠ Mikrofon terputus');
+ }catch(e){warn('⚠ Mikrofon gagal dibuka ('+e.name+')')}
+}
+function fill(){
+ slots.forEach(s=>{s.sel.replaceChildren(new Option('Pilih kamera',''),...cams.map((c,i)=>new Option(c.label||'Kamera '+(i+1),c.deviceId)));
+  s.sel.value=cams.some(c=>c.deviceId===s.dev)?s.dev:''});
+}
+async function scan(){
+ const all=await navigator.mediaDevices.enumerateDevices();
+ cams=all.filter(d=>d.kind==='videoinput');
+ const m=$('mic').value||saved.mic||'';
+ $('mic').replaceChildren(new Option('Tanpa audio',''),...all.filter(d=>d.kind==='audioinput').map(d=>new Option(d.label||'Mikrofon',d.deviceId)));
+ $('mic').value=m;if($('mic').selectedIndex<0)$('mic').value='';
+ fill();
+ slots.forEach(s=>{if(!s.stream&&cams.some(c=>c.deviceId===s.dev))bukaKamera(s)});
+ if($('mic').value&&!micStream?.active)openMic();
+}
+
+function source(c,i,x,y,w,h){
+ const s=slots[i], v=s?.video;
+ if(s?.stream&&v.readyState>=2){
+  const k=Math.min(w/v.videoWidth,h/v.videoHeight), dw=v.videoWidth*k, dh=v.videoHeight*k;
+  c.fillStyle='#000';c.fillRect(x,y,w,h);c.drawImage(v,x+(w-dw)/2,y+(h-dh)/2,dw,dh);
+ }else{
+  ['#ccc','#cc0','#0cc','#0c0','#c0c','#c00','#00c'].forEach((col,n)=>{c.fillStyle=col;c.fillRect(x+n*w/7,y,w/7+1,h)});
+  c.fillStyle='#000';c.fillRect(x,y+h*.75,w,h*.25);
+  c.fillStyle='#fff';c.font=`${h*.1}px sans-serif`;c.textAlign='center';c.fillText((s?.label||'')+' tidak ada sinyal',x+w/2,y+h*.9);
+ }
+}
+function program(t){
+ const c=pg, type=$('type').value;
+ source(c,P,0,0,W,H);
+ if(t>0){
+  c.save();
+  if(type==='mix'){c.globalAlpha=t;source(c,V,0,0,W,H)}
+  else if(type==='dip'){if(t>=.5)source(c,V,0,0,W,H);c.globalAlpha=1-Math.abs(2*t-1);c.fillStyle='#000';c.fillRect(0,0,W,H)}
+  else if(type==='wipe'){c.beginPath();c.rect(0,0,W*t,H);c.clip();source(c,V,0,0,W,H)}
+  else{source(c,P,-W*t,0,W,H);source(c,V,W*(1-t),0,W,H)}
+  c.restore();
+ }
+ if($('pip').checked){
+  const p=$('pippos').value, x=p[1]==='l'?60:W-540, y=p[0]==='t'?60:H-330;
+  c.fillStyle='#fff';c.fillRect(x-4,y-4,488,278);source(c,+$('pipsrc').value,x,y,480,270);
+ }
+ if(ltA>0){
+  const x=-900+980*ltA;
+  c.textAlign='left';c.fillStyle='rgba(10,20,40,.88)';c.fillRect(x,810,820,160);
+  c.fillStyle='#f5b400';c.fillRect(x,810,14,160);
+  c.fillStyle='#fff';c.font='bold 62px sans-serif';c.fillText($('ltn').value,x+44,885,750);
+  c.font='38px sans-serif';c.fillText($('ltt').value,x+44,942,750);
+ }
+ if(ftb>0){c.fillStyle=`rgba(0,0,0,${ftb})`;c.fillRect(0,0,W,H)}
+}
+function render(now){
+ if(now-last<1000/30-4)return;
+ const dt=Math.min((now-last)/1000,.1);last=now;
+ const d=+$('dur').value;
+ if(trans?.auto){trans.t+=dt/d;if(trans.t>=1){resetT();swap()}}
+ ftb+=Math.sign(ftbTo-ftb)*Math.min(Math.abs(ftbTo-ftb),dt/d);
+ ltA+=Math.sign((ltOn?1:0)-ltA)*Math.min(Math.abs((ltOn?1:0)-ltA),dt*2.5);
+ if(gain)gain.gain.value=1-ftb;
+ program(trans?trans.t:0);
+ source(pv,V,0,0,640,360);
+ slots.forEach((s,i)=>source(s.ctx,i,0,0,320,180));
+ frames++;
+ if(now-fpsT>=1000){$('fps').textContent=Math.round(frames*1000/(now-fpsT))+' FPS';frames=0;fpsT=now}
+ if(recs.length){const t=Math.floor((now-recStart)/1000);$('time').textContent='● '+new Date(t*1000).toISOString().slice(11,19)}
+}
+(function loop(now){render(performance.now());requestAnimationFrame(loop)})();
+// Cadangan saat tab disembunyikan (rAF berhenti)
+const tick=new Worker(URL.createObjectURL(new Blob(['setInterval(()=>postMessage(0),33)'],{type:'text/javascript'})));
+tick.onmessage=()=>{if(document.hidden)render(performance.now())};
+
+function record(stream,name){
+ const type=['video/mp4;codecs=avc1,mp4a.40.2','video/webm;codecs=vp9,opus','video/webm'].find(t=>MediaRecorder.isTypeSupported(t));
+ const r=new MediaRecorder(stream,{mimeType:type,videoBitsPerSecond:8e6}), data=[];
+ r.ondataavailable=e=>data.push(e.data);
+ r.onstop=()=>{const a=document.createElement('a');a.href=URL.createObjectURL(new Blob(data,{type}));
+  a.download=name.replace(/[^\w-]+/g,'_')+'-'+Date.now()+(type.includes('mp4')?'.mp4':'.webm');a.textContent='⬇ '+a.download;a.style.color='#8cf';$('files').append(a)};
+ r.start(1000);recs.push(r);
+}
+$('rec').onclick=()=>{
+ if(recs.length){recs.forEach(r=>r.state!=='inactive'&&r.stop());recs=[];$('rec').className='';$('rec').textContent='REC';return}
+ const audio=$('mic').value?dest.stream.getAudioTracks():[];
+ recStart=performance.now();
+ record(new MediaStream([...$('pg').captureStream(30).getVideoTracks(),...audio]),'program');
+ if($('iso').checked)slots.forEach(s=>s.stream&&record(new MediaStream([...s.stream.getVideoTracks(),...audio]),s.label));
+ $('rec').className='on-p';$('rec').textContent='STOP';
+};
+$('out').onclick=()=>{
+ const w=window.open('','output','width=960,height=540');
+ if(!w)return warn('⚠ Izinkan pop-up untuk membuka output');
+ w.document.body.style.cssText='margin:0;background:#000;cursor:none';
+ w.document.title='Program output';
+ const v=w.document.createElement('video');v.muted=true;v.autoplay=true;
+ v.style.cssText='width:100vw;height:100vh;object-fit:contain';
+ v.srcObject=$('pg').captureStream(30);w.document.body.replaceChildren(v);v.play();
+ w.document.ondblclick=()=>w.document.documentElement.requestFullscreen();
+};
+addEventListener('beforeunload',e=>{if(recs.length)e.preventDefault()});
+
+$('cut').onclick=cut;$('auto').onclick=auto;
+$('ftb').onclick=()=>{ftbTo=1-ftbTo;$('ftb').classList.toggle('on-p',!!ftbTo)};
+$('lt').onclick=()=>{ltOn=!ltOn;$('lt').classList.toggle('on',ltOn)};
+$('tbar').oninput=e=>{
+ if(P===V)return;
+ const x=e.target.value/1000, t=tbarRev?1-x:x;
+ if(t>=1){tbarRev=!tbarRev;trans=null;swap()}else trans=t>0?{t}:null;
+};
+$('add').onclick=()=>{addSlot();save()};
+$('mic').onchange=()=>{openMic();save()};
+['dur','type','ltn','ltt','pippos'].forEach(id=>{if(saved[id]!=null)$(id).value=saved[id];$(id).addEventListener('change',save)});
+document.addEventListener('click',e=>{ac?.resume();e.target.closest('button')?.blur()});
+document.addEventListener('keydown',e=>{
+ if(e.target.matches('select,input:not([type=range]):not([type=checkbox])')||e.ctrlKey||e.metaKey||e.altKey)return;
+ const n=/^(Digit|Numpad)([1-4])$/.exec(e.code);
+ const act=n?()=>e.shiftKey?direct(n[2]-1):preview(n[2]-1):{Space:cut,Enter:auto,NumpadEnter:auto,KeyB:()=>$('ftb').click()}[e.code];
+ if(act){e.preventDefault();if(!e.repeat)act()}
+});
+
+(saved.slots||[{},{},{}]).forEach(addSlot);
+(async()=>{
+ if(!navigator.mediaDevices)return warn('⚠ Kamera diblokir. Buka lewat http://localhost atau https.');
+ ac=new AudioContext();gain=ac.createGain();dest=ac.createMediaStreamDestination();gain.connect(dest);
+ for(const c of [{video:true},{audio:true}]){
+  try{(await navigator.mediaDevices.getUserMedia(c)).getTracks().forEach(t=>t.stop())}
+  catch(e){warn('⚠ Izin '+(c.video?'kamera':'mikrofon')+' belum diberikan')}
+ }
+ await scan();
+ if(!slots.some(s=>s.dev))for(let i=0;i<slots.length&&i<cams.length;i++){slots[i].dev=cams[i].deviceId;slots[i].sel.value=slots[i].dev;await bukaKamera(slots[i])}
+ navigator.mediaDevices.ondevicechange=scan;
+})();
+</script></body></html>
